@@ -292,6 +292,72 @@ def _vault_lookup(target: str, root: Path) -> "Path | None":
     return min(matches)[2]
 
 
+# Fork-local --context-root (AgentToolkit Context infrastructure): the folder
+# whose bare wikilinks resolve only among its own files. The CLI and the rebuild
+# publish it as an absolute path in this variable, so pool workers inherit it.
+_CONTEXT_ROOT_ENV = "GRAPHIFY_CONTEXT_ROOT"
+
+
+def _context_root() -> "Path | None":
+    raw = os.environ.get(_CONTEXT_ROOT_ENV)
+    return Path(raw) if raw else None
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    """Whether *path* is *root* or below it, lexically or after resolving links.
+
+    The lexical test keeps a junction root (a linked worktree's Context) whole;
+    the resolved test covers a caller that handed over resolved paths.
+    """
+    for p, r in ((os.path.abspath(path), os.path.abspath(root)),
+                 (os.path.realpath(path), os.path.realpath(root))):
+        p, r = os.path.normcase(p), os.path.normcase(r).rstrip("\\/")
+        if p == r or p.startswith(r + os.sep):
+            return True
+    return False
+
+
+def _walk_context_markdown(root: Path) -> "list[Path]":
+    """Every linkable document under *root*, ignore rules not applied.
+
+    Only .git folders are skipped. os.walk lists *root* itself even when it is
+    a junction or a symbolic link.
+    """
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for fname in sorted(filenames):
+            if Path(fname).suffix.lower() in _MD_LINKABLE_EXTS:
+                found.append(Path(dirpath) / fname)
+    return found
+
+
+def context_markdown_names(root: Path) -> "list[str]":
+    """Sorted casefolded file names under *root*, repeats kept, for the rebuild's
+    relink trigger: an add, a delete, a rename or a new duplicate changes it."""
+    return sorted(_nfc(p.name).casefold() for p in _walk_context_markdown(root))
+
+
+def _context_lookup(target: str, root: Path) -> "Path | None":
+    """Resolve a bare wikilink target (``name.md``) inside *root* only.
+
+    Matches the file name casefolded, as the Context validator does. No match
+    or several matches resolve to nothing, with no fallback elsewhere.
+    """
+    key = "context\x00" + os.path.abspath(root)
+    index = _MD_LINK_INDEX_CACHE.get(key)
+    if index is None:
+        index = {}
+        try:
+            for p in _walk_context_markdown(root):
+                index.setdefault(_nfc(p.name).casefold(), []).append(p)
+        except OSError:
+            index = {}
+        _MD_LINK_INDEX_CACHE[key] = index
+    hits = index.get(_nfc(target).casefold(), [])
+    return Path(os.path.normpath(str(hits[0]))) if len(hits) == 1 else None
+
+
 def _percent_decoded(target: str, source_dir: Path) -> str:
     """Decode a URL-style link destination such as ``My%20Note.md``.
 
@@ -388,6 +454,10 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
             return hit if hit is not None and hit.is_file() else None
         except OSError:
             return None
+    if wikilink and "/" not in target and "\\" not in target:
+        context_root = _context_root()
+        if context_root is not None and _is_under(source_dir, context_root):
+            return _context_lookup(target, context_root)
     candidate = Path(target)
     if not candidate.is_absolute():
         candidate = source_dir / candidate

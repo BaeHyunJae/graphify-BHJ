@@ -1957,6 +1957,19 @@ def _clone_repo(
     return dest
 
 
+def _context_root_arg(raw: "str | None") -> str:
+    """Validate a --context-root value (fork-local) or exit with a usage error."""
+    from graphify.watch import _normalize_context_root
+    norm = _normalize_context_root(raw or "")
+    if norm is None:
+        print(
+            f"error: --context-root needs a relative folder inside the scan root (got {raw!r})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return norm
+
+
 def _reenter_main() -> None:
     from graphify.__main__ import main
     main()
@@ -3519,6 +3532,7 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[2:]
         watch_arg: str | None = None
         update_follow_links: list[str] = []
+        update_context_root: str | None = None
         _args_iter = iter(args)
         for a in _args_iter:
             if a == "--force":
@@ -3536,6 +3550,10 @@ def dispatch_command(cmd: str) -> None:
                 continue
             if a.startswith("--follow-link="):
                 update_follow_links.append(a.split("=", 1)[1])
+                continue
+            if a == "--context-root" or a.startswith("--context-root="):
+                _val = a.split("=", 1)[1] if "=" in a else next(_args_iter, None)
+                update_context_root = _context_root_arg(_val)
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -3563,12 +3581,14 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
         from graphify.watch import _rebuild_code
 
-        if update_follow_links:
+        if update_follow_links or update_context_root:
             # Persist like extract does, so _rebuild_code (and every later
-            # flag-less update) scans the same link folders.
+            # flag-less update) scans the same link folders and Context root.
             from graphify.watch import _write_build_config
             _write_build_config(
-                watch_path / _GRAPHIFY_OUT, excludes=None, follow_links=update_follow_links
+                watch_path / _GRAPHIFY_OUT, excludes=None,
+                follow_links=update_follow_links or None,
+                context_root=update_context_root,
             )
 
         print(f"Updating code graph in {watch_path} (no LLM needed)...")
@@ -4427,7 +4447,7 @@ def dispatch_command(cmd: str) -> None:
             print(
                 "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|deepseek|ollama] "
                 "[--model M] [--mode deep] [--out DIR|--output DIR] [--google-workspace] [--no-cluster] "
-                "[--no-gitignore] [--follow-link PATH]... [--code-only] [--no-dedup] "
+                "[--no-gitignore] [--follow-link PATH]... [--context-root DIR] [--code-only] [--no-dedup] "
                 "[--max-workers N] [--token-budget N] [--max-concurrency N] "
                 "[--api-timeout S] [--postgres DSN] [--cargo] [--allow-partial] "
                 "[--allow-dedup-shrink] [--timing]",
@@ -4480,6 +4500,8 @@ def dispatch_command(cmd: str) -> None:
         cli_excludes: list[str] = []
         # --follow-link (fork-local, repeatable): in-root link folders to index.
         cli_follow_links: list[str] = []
+        # --context-root (fork-local): the folder whose bare wikilinks resolve inside it.
+        cli_context_root: str | None = None
         cli_timing: bool = False
         # --force parity with `graphify update`: the flag or GRAPHIFY_FORCE=1
         # disables the incremental gate and skips semantic-cache reads (#1894).
@@ -4546,6 +4568,10 @@ def dispatch_command(cmd: str) -> None:
                 cli_follow_links.append(args[i + 1]); i += 2
             elif a.startswith("--follow-link="):
                 cli_follow_links.append(a.split("=", 1)[1]); i += 1
+            elif a == "--context-root":
+                cli_context_root = _context_root_arg(args[i + 1] if i + 1 < len(args) else None); i += 2
+            elif a.startswith("--context-root="):
+                cli_context_root = _context_root_arg(a.split("=", 1)[1]); i += 1
             elif a == "--global":
                 global_merge = True; i += 1
             elif a == "--as" and i + 1 < len(args):
@@ -4642,6 +4668,8 @@ def dispatch_command(cmd: str) -> None:
             _read_build_excludes as _read_build_ex,
             _read_build_gitignore as _read_build_gi,
             _read_build_follow_links as _read_build_fl,
+            _read_build_context_root as _read_build_cr,
+            _publish_context_root,
         )
         # #1971 persistence: an explicit --no-gitignore persists False; a later
         # flag-less `graphify extract` must NOT clobber it back to True, which
@@ -4660,7 +4688,9 @@ def dispatch_command(cmd: str) -> None:
             gitignore=False if no_gitignore else None,
             code_only=True if code_only else None,
             follow_links=cli_follow_links or None,
+            context_root=cli_context_root,
         )
+        _publish_context_root(target, cli_context_root or _read_build_cr(graphify_out))
 
         stages = _StageTimer(cli_timing)
 

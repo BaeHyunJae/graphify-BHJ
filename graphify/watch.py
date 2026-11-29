@@ -146,6 +146,7 @@ def _write_build_config(
     gitignore: bool | None = None,
     code_only: bool | None = None,
     follow_links: "list[str] | None" = None,
+    context_root: "str | None" = None,
 ) -> None:
     """Persist corpus-shaping options under ``out_dir``.
 
@@ -153,7 +154,8 @@ def _write_build_config(
     ``code_only`` records that the graph was built with ``extract --code-only``
     so a later hook/update/watch rebuild keeps that scope (#4923).
     """
-    if not excludes and gitignore is None and code_only is None and not follow_links:
+    if (not excludes and gitignore is None and code_only is None and not follow_links
+            and not context_root):
         return
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +174,8 @@ def _write_build_config(
             config["code_only"] = code_only
         if follow_links:
             config["follow_links"] = list(follow_links)
+        if context_root:
+            config["context_root"] = context_root
         path.write_text(json.dumps(config), encoding="utf-8")
     except OSError:
         pass
@@ -216,6 +220,40 @@ def _read_build_follow_links(out_dir: Path) -> list[str]:
     except (OSError, json.JSONDecodeError):
         pass
     return []
+
+
+def _read_build_context_root(out_dir: Path) -> "str | None":
+    """Return the persisted ``--context-root`` folder for this graph, or None (fork-local)."""
+    try:
+        path = out_dir / _BUILD_CONFIG_FILENAME
+        if path.is_file():
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            cr = cfg.get("context_root") if isinstance(cfg, dict) else None
+            if isinstance(cr, str) and cr:
+                return cr
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def _normalize_context_root(raw: str) -> "str | None":
+    """``--context-root`` as a scan-root-relative posix path, or None when it is
+    absolute or leaves the scan root (fork-local)."""
+    if not raw or Path(raw).is_absolute() or Path(raw).drive or raw.startswith(("/", "\\")):
+        return None
+    norm = os.path.normpath(raw).replace("\\", "/")
+    if norm == "." or norm == ".." or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _publish_context_root(scan_root: Path, context_root: "str | None") -> None:
+    """Hand the Markdown extractor the absolute Context root, or clear it."""
+    from graphify.extractors.markdown import _CONTEXT_ROOT_ENV
+    if context_root:
+        os.environ[_CONTEXT_ROOT_ENV] = os.path.abspath(scan_root / context_root)
+    else:
+        os.environ.pop(_CONTEXT_ROOT_ENV, None)
 
 
 def _read_build_code_only(out_dir: Path) -> bool:
@@ -2224,6 +2262,8 @@ def _current_build_state(
     scan_digest: str,
     code_only: bool = False,
     follow_links: list[str] | None = None,
+    context_root: str | None = None,
+    context_md_names: list[str] | None = None,
 ) -> dict:
     """Everything besides file content that a rebuild's output depends on (#4740).
 
@@ -2252,6 +2292,10 @@ def _current_build_state(
         "excludes": sorted(excludes or []),
         "code_only": bool(code_only),
         "follow_links": sorted(follow_links or []),
+        # Fork-local: the Context root and its Markdown names. A changed name
+        # set relinks every Markdown file under the root (see _rebuild_code).
+        "context_root": context_root or "",
+        "context_md_names": list(context_md_names or []),
         "rcfile": rc_digest,
         # Env knobs that change the written output rather than just the timing:
         # the viz cap removes graph.html outright, and the ambiguous-edge scale
@@ -2327,6 +2371,20 @@ def _write_build_state(out: Path, state: dict, *, full_clean: bool) -> None:
         )
     except OSError:
         pass
+
+
+def _context_state_changed(out: Path, context_root: "str | None", names: list[str]) -> bool:
+    """Whether the Context root or its Markdown names differ from the last stamp
+    (fork-local). A missing or unreadable stamp counts as changed."""
+    if not context_root:
+        return False
+    try:
+        prev = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(prev, dict):
+        return True
+    return prev.get("context_root") != context_root or prev.get("context_md_names") != names
 
 
 def _build_state_matches(out: Path, state: dict) -> bool:
@@ -2644,6 +2702,18 @@ def _rebuild_code(
         # `--code-only` graph silently grows doc nodes on the next hook rebuild.
         _code_only = _read_build_code_only(out)
         _follow_links = _read_build_follow_links(out)
+        # Fork-local --context-root: publish the root to the Markdown extractor
+        # and take its Markdown names, which decide the relink below.
+        _context_root_rel = _read_build_context_root(out)
+        _publish_context_root(watch_path, _context_root_rel)
+        _context_md_names: list[str] = []
+        if _context_root_rel:
+            from graphify.extractors.markdown import context_markdown_names
+            try:
+                _context_md_names = context_markdown_names(watch_path / _context_root_rel)
+            except OSError:
+                _context_md_names = []
+        _context_relink = _context_state_changed(out, _context_root_rel, _context_md_names)
         detected = detect(
             watch_path, follow_symlinks=follow_symlinks,
             extra_excludes=_persisted_excludes or None,
@@ -2692,6 +2762,8 @@ def _rebuild_code(
             scan_digest=_scan_digest(detected),
             code_only=_code_only,
             follow_links=_follow_links,
+            context_root=_context_root_rel,
+            context_md_names=_context_md_names,
         )
 
         report_path = out / "GRAPH_REPORT.md"
@@ -2763,7 +2835,7 @@ def _rebuild_code(
                             f"[graphify watch] Incremental: none of the {scanned} scanned "
                             "files differ from the last build."
                         )
-                        if not excluded_rows and not report_missing:
+                        if not excluded_rows and not report_missing and not _context_relink:
                             return True
 
         # #2495: hand reconcile the same ignore decisions the detect() call
@@ -2872,6 +2944,21 @@ def _rebuild_code(
         # Incremental path: when the caller passed an explicit change list,
         # extract only changed-and-still-existing files. Deleted paths are
         # tracked separately so their stale nodes can be evicted below.
+        # Fork-local: bare wikilinks under the Context root resolve against its
+        # file names, and an incremental pass relinks only what it re-extracts.
+        # When those names changed (an add, a delete, a rename, a new duplicate),
+        # an unchanged file's [[name]] may now resolve differently, so every
+        # Markdown file under the root is re-extracted and relinked.
+        if _context_relink and changed_paths is not None:
+            from graphify.extractors.markdown import _is_under
+            _context_abs = watch_path / _context_root_rel
+            _context_md = [p for p in ast_doc_files if _is_under(p, _context_abs)]
+            print(
+                f"[graphify watch] Context Markdown names changed; relinking "
+                f"{len(_context_md)} file(s) under {_context_root_rel}."
+            )
+            changed_paths = [*changed_paths, *_context_md]
+
         deleted_paths: set[str] = set()
         deleted_source_identities: set[str] = set()
         def _add_deleted_source(path: Path) -> None:

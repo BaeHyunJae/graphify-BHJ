@@ -2226,6 +2226,17 @@ def _resolved_root(root: Path) -> Path:
     return got
 
 
+def _is_junction(path: Path) -> bool:
+    """os.path.isjunction, which Python 3.11 lacks: there, read the Windows reparse tag."""
+    if hasattr(os.path, "isjunction"):
+        return os.path.isjunction(path)
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag != 0 and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+
+
 def _followed_link_targets(root: Path, follow_links: list[str] | None) -> dict[Path, Path]:
     """Map each listed in-root link folder (lexical, absolute) to its resolved target.
 
@@ -2238,7 +2249,7 @@ def _followed_link_targets(root: Path, follow_links: list[str] | None) -> dict[P
         rel = Path(str(raw).strip().strip("/\\"))
         link = root / rel
         try:
-            is_junction = getattr(os.path, "isjunction", lambda _p: False)(link)
+            is_junction = _is_junction(link)
             if (
                 rel.is_absolute() or ".." in rel.parts
                 or not (link.is_symlink() or is_junction) or not link.is_dir()

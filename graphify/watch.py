@@ -2083,13 +2083,17 @@ def _reconcile_existing_graph(
             for edge in existing.get("links", existing.get("edges", []))
             for endpoint in (edge.get("source"), edge.get("target"))
         }
+        # An external stub is minted again from this write's import edges, and
+        # only where an edge's target resolves to no node. Keeping the saved one
+        # let a rewritten file's import edge resolve to it instead, so an edge
+        # and a stub a full build does not have survived (#5505 follow-up).
         preserved_nodes = [
             node
             for node in preserved_nodes
-            if node["id"] in referenced_ids
-            or not (
-                _is_external_stub(node)
-                or (
+            if not _is_external_stub(node)
+            and (
+                node["id"] in referenced_ids
+                or not (
                     not node.get("source_file")
                     and _is_ast_tier(node)
                     and node["id"] in previously_referenced

@@ -637,6 +637,36 @@ def _graph_ids(root: Path) -> tuple[set, set]:
     return nodes, edges
 
 
+def _graph_view(root: Path) -> dict:
+    """What query and explain read: ids, edges, and each node's community.
+
+    A community is compared by its members. Its integer id and name are left
+    out: update maps both onto the previous graph's (#2298, #3334), and a full
+    build has no previous graph.
+    """
+    data = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    members: dict = {}
+    for n in data["nodes"]:
+        members.setdefault(n.get("community"), set()).add(n["id"])
+    return {
+        "nodes": {n["id"] for n in data["nodes"]},
+        "edges": {(e["source"], e["target"], e.get("relation")) for e in data["links"]},
+        "communities": {
+            n["id"]: frozenset(members[n.get("community")])
+            for n in data["nodes"]
+        },
+    }
+
+
+def _cpp_generated_include(root: Path) -> None:
+    """a.h includes a header no scanned file provides, so its import is a stub."""
+    src = root / "src"
+    src.mkdir(parents=True)
+    (src / "a.h").write_text('#include "a.generated.h"\nclass A {\npublic:\n  void go();\n};\n', encoding="utf-8")
+    (src / "a.cpp").write_text('#include "a.h"\nvoid A::go() {}\n', encoding="utf-8")
+    (src / "util.cpp").write_text("int helper() { return 1; }\n", encoding="utf-8")
+
+
 def test_update_full_matches_a_full_build_after_a_change(tmp_path):
     """update --full re-extracts the whole code corpus once anything changed.
 
@@ -663,6 +693,57 @@ def test_update_full_matches_a_full_build_after_a_change(tmp_path):
     assert r.returncode == 0, r.stderr
 
     assert _graph_ids(project) == _graph_ids(fresh)
+
+
+def test_update_full_matches_a_full_build_with_communities(tmp_path):
+    """The clustered write of update --full equals a full build in its nodes,
+    edges, and community memberships."""
+    project = tmp_path / "project"
+    _cpp_forward_pair(project)
+    r = _run(["update", ".", "--full"], project)
+    assert r.returncode == 0, r.stderr
+
+    (project / "src" / "b.h").write_text(
+        "class B {\npublic:\n  void go();\n  int n;\n};\n", encoding="utf-8"
+    )
+    r = _run(["update", ".", "--full"], project)
+    assert r.returncode == 0, r.stderr
+
+    fresh = tmp_path / "fresh"
+    _cpp_forward_pair(fresh)
+    (fresh / "src" / "b.h").write_text(
+        "class B {\npublic:\n  void go();\n  int n;\n};\n", encoding="utf-8"
+    )
+    r = _run(["update", "."], fresh)
+    assert r.returncode == 0, r.stderr
+
+    assert _graph_view(project) == _graph_view(fresh)
+
+
+@pytest.mark.parametrize("cluster", [[], ["--no-cluster"]])
+def test_update_full_drops_an_external_stub_a_full_build_would_not_mint(tmp_path, cluster):
+    """Renaming a.cpp gives a.h the unsalted id, and a full build then resolves
+    a.h's unresolved include to a.h itself, so no `a` stub exists. The saved
+    stub must not survive the update and keep that include edge alive."""
+    project = tmp_path / "project"
+    _cpp_generated_include(project)
+    r = _run(["update", ".", "--full", *cluster], project)
+    assert r.returncode == 0, r.stderr
+
+    (project / "src" / "a.cpp").rename(project / "src" / "akeep.cpp")
+    r = _run(["update", ".", "--full", *cluster], project)
+    assert r.returncode == 0, r.stderr
+
+    fresh = tmp_path / "fresh"
+    _cpp_generated_include(fresh)
+    (fresh / "src" / "a.cpp").rename(fresh / "src" / "akeep.cpp")
+    r = _run(["update", ".", *cluster], fresh)
+    assert r.returncode == 0, r.stderr
+
+    if "--no-cluster" in cluster:
+        assert _graph_ids(project) == _graph_ids(fresh)
+    else:
+        assert _graph_view(project) == _graph_view(fresh)
 
 
 def test_update_full_skips_extraction_when_nothing_changed(tmp_path):

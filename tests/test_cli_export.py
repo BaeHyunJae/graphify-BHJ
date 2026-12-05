@@ -620,6 +620,62 @@ def test_update_no_cluster_writes_raw_graph(tmp_path):
     assert all("community" not in node for node in data["nodes"])
 
 
+def _cpp_forward_pair(root: Path) -> None:
+    """a.h forward-declares B, and a.cpp shares a.h's stem but holds no member of A."""
+    src = root / "src"
+    src.mkdir(parents=True)
+    (src / "a.h").write_text("class B;\nclass A {\npublic:\n  B* b;\n  void run();\n};\n", encoding="utf-8")
+    (src / "a.cpp").write_text('#include "a.h"\nint helper() { return 1; }\n', encoding="utf-8")
+    (src / "b.h").write_text("class B {\npublic:\n  void go();\n};\n", encoding="utf-8")
+    (src / "b.cpp").write_text('#include "b.h"\nvoid B::go() {}\n', encoding="utf-8")
+
+
+def _graph_ids(root: Path) -> tuple[set, set]:
+    data = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    nodes = {n["id"] for n in data["nodes"]}
+    edges = {(e["source"], e["target"], e.get("relation")) for e in data["links"]}
+    return nodes, edges
+
+
+def test_update_full_matches_a_full_build_after_a_change(tmp_path):
+    """update --full re-extracts the whole code corpus once anything changed.
+
+    Editing b.h widens the incremental batch to a.h, which forward-declares B,
+    but not to a.cpp, so a.h loses the salted ids a full build gives it.
+    """
+    project = tmp_path / "project"
+    _cpp_forward_pair(project)
+    r = _run(["update", ".", "--no-cluster", "--full"], project)
+    assert r.returncode == 0, r.stderr
+
+    (project / "src" / "b.h").write_text(
+        "class B {\npublic:\n  void go();\n  int n;\n};\n", encoding="utf-8"
+    )
+    r = _run(["update", ".", "--no-cluster", "--full"], project)
+    assert r.returncode == 0, r.stderr
+
+    fresh = tmp_path / "fresh"
+    _cpp_forward_pair(fresh)
+    (fresh / "src" / "b.h").write_text(
+        "class B {\npublic:\n  void go();\n  int n;\n};\n", encoding="utf-8"
+    )
+    r = _run(["update", ".", "--no-cluster"], fresh)
+    assert r.returncode == 0, r.stderr
+
+    assert _graph_ids(project) == _graph_ids(fresh)
+
+
+def test_update_full_skips_extraction_when_nothing_changed(tmp_path):
+    project = tmp_path / "project"
+    _cpp_forward_pair(project)
+    r = _run(["update", ".", "--no-cluster", "--full"], project)
+    assert r.returncode == 0, r.stderr
+
+    r = _run(["update", ".", "--no-cluster", "--full"], project)
+    assert r.returncode == 0, r.stderr
+    assert "No relevant changes" in r.stdout
+
+
 def test_extract_no_cluster_marks_parallel_links_as_multigraph(tmp_path):
     src = tmp_path / "sample.ts"
     src.write_text(

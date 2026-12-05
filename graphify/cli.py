@@ -3699,6 +3699,7 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        full = False
         args = sys.argv[2:]
         watch_arg: str | None = None
         update_follow_links: list[str] = []
@@ -3710,6 +3711,9 @@ def dispatch_command(cmd: str) -> None:
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                continue
+            if a == "--full":
+                full = True
                 continue
             if a == "--follow-link":
                 _val = next(_args_iter, None)
@@ -3768,10 +3772,13 @@ def dispatch_command(cmd: str) -> None:
         # #4740: re-extract only the files whose content differs from the
         # manifest, so a warm tree costs what changed rather than the whole
         # corpus. `--force` and a missing/unreadable manifest both keep the
-        # full path (see _rebuild_code).
+        # full path (see _rebuild_code). `--full` keeps the no-change gate but
+        # re-extracts the whole code corpus (AST-cache-served) once anything
+        # changed, so the result matches a full build even where a partial
+        # batch would not (#5505).
         ok = _rebuild_code(
             watch_path,
-            incremental=True,
+            incremental=not full,
             force=force,
             no_cluster=no_cluster,
             block_on_lock=True,

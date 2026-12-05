@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import os
+import string
 import unicodedata
 
 from pathlib import Path
@@ -82,6 +83,102 @@ _MD_ATX_CLOSING_RE = re.compile(r'(?:^|[ \t]+)#+[ \t]*$')
 # the line (an info string on an opener). Leading whitespace is accepted at any
 # depth, as before, so a fence inside a nested list item still counts.
 _MD_FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})(.*)$')
+
+
+# A line that starts a list item. It begins a new block, so an inline code
+# span never runs from one list item into the next.
+_MD_LIST_ITEM_RE = re.compile(r'^\s*(?:[-+*]|\d{1,9}[.)])(?:\s|$)')
+
+
+def _code_span_ranges(text: str) -> "list[tuple[int, int]]":
+    """(start, end) of each inline code span in *text*, backticks included.
+
+    CommonMark: a run of N backticks opens a span that only the next run of
+    exactly N backticks closes; a run with no such closer is literal text. A
+    backslash escapes the backtick after it outside a span, and has no effect
+    inside one. *text* may hold several lines of one paragraph (fork-local:
+    a wikilink inside a code span is not a link, as in Obsidian).
+    """
+    ranges: "list[tuple[int, int]]" = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in string.punctuation:
+            i += 2
+            continue
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        k, close = j, None
+        while k < n:
+            if text[k] != "`":
+                k += 1
+                continue
+            m = k
+            while m < n and text[m] == "`":
+                m += 1
+            if m - k == j - i:
+                close = m
+                break
+            k = m
+        if close is None:
+            i = j
+            continue
+        ranges.append((i, close))
+        i = close
+    return ranges
+
+
+def _outside_code_spans(spans: "list[tuple[int, int]]", start: int, end: int) -> bool:
+    return all(end <= a or start >= b for a, b in spans)
+
+
+def _body_code_spans(lines: "list[str]", body_start: int) -> "dict[int, list[tuple[int, int]]]":
+    """Line index -> code-span ranges on that line, for body prose lines.
+
+    Paragraph text is joined across lines so a span may run over a line break.
+    A blank line, a fence or the lines it encloses, an ATX heading and a list
+    item start end the block, as they end a paragraph. Fences are tracked from
+    the first line exactly as extract_markdown's main loop tracks them.
+    """
+    spans: "dict[int, list[tuple[int, int]]]" = {}
+    block: "list[int]" = []
+
+    def flush() -> None:
+        if not block:
+            return
+        offsets, pos = [], 0
+        for idx in block:
+            offsets.append(pos)
+            pos += len(lines[idx]) + 1
+        for a, b in _code_span_ranges("\n".join(lines[idx] for idx in block)):
+            for idx, off in zip(block, offsets):
+                lo, hi = max(a, off), min(b, off + len(lines[idx]) + 1)
+                if lo < hi:
+                    spans.setdefault(idx, []).append((lo - off, hi - off))
+        block.clear()
+
+    fence: "tuple[str, int] | None" = None
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        opened = _fence_open(line)
+        if opened is not None:
+            flush()
+            fence = opened
+            continue
+        if idx < body_start or not line.strip() or _MD_ATX_HEADING_RE.match(line):
+            flush()
+            continue
+        if _MD_LIST_ITEM_RE.match(line):
+            flush()
+        block.append(idx)
+    flush()
+    return spans
 
 
 def _fence_open(line: str) -> "tuple[str, int] | None":
@@ -753,6 +850,7 @@ def extract_markdown(path: Path) -> dict:
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
     fence: "tuple[str, int] | None" = None  # (char, length) of the open fence
+    body_spans = _body_code_spans(lines, body_start)
 
     for line_num_0, line_text in enumerate(lines):
         line_num = line_num_0 + 1
@@ -817,8 +915,10 @@ def extract_markdown(path: Path) -> dict:
                 _label = _label or _text
                 if _label in ref_defs:
                     add_link(ref_defs[_label], line_num, owner=h_nid)
+            title_spans = _code_span_ranges(title)
             for m in _MD_WIKILINK_RE.finditer(title):
-                add_link(m.group(1), line_num, owner=h_nid, wikilink=True)
+                if _outside_code_spans(title_spans, m.start(), m.end()):
+                    add_link(m.group(1), line_num, owner=h_nid, wikilink=True)
             # A code span in the heading itself is that heading's mention.
             for m in _MD_CODE_SPAN_RE.finditer(title):
                 add_mention(h_nid, m.group(2), line_num)
@@ -834,8 +934,10 @@ def extract_markdown(path: Path) -> dict:
             _label = _label or _text
             if _label in ref_defs:
                 add_link(ref_defs[_label], line_num, owner=owner)
+        line_spans = body_spans.get(line_num_0, [])
         for m in _MD_WIKILINK_RE.finditer(line_text):
-            add_link(m.group(1), line_num, owner=owner, wikilink=True)
+            if _outside_code_spans(line_spans, m.start(), m.end()):
+                add_link(m.group(1), line_num, owner=owner, wikilink=True)
         ref_def = _MD_REF_DEF_RE.match(line_text)
         if ref_def:
             # A definition is not a use. A document definition keeps its

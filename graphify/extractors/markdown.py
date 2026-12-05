@@ -85,9 +85,13 @@ _MD_ATX_CLOSING_RE = re.compile(r'(?:^|[ \t]+)#+[ \t]*$')
 _MD_FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})(.*)$')
 
 
-# A line that starts a list item. It begins a new block, so an inline code
-# span never runs from one list item into the next.
-_MD_LIST_ITEM_RE = re.compile(r'^\s*(?:[-+*]|\d{1,9}[.)])(?:\s|$)')
+# Block structure that ends a paragraph, so an inline code span never runs
+# across it (CommonMark). A block quote marker, consumed one level at a time; a
+# list item marker (group 1: bullet, group 2: ordered start, group 3: whether
+# the item has content); a thematic break.
+_MD_QUOTE_MARKER_RE = re.compile(r'^ {0,3}>[ \t]?')
+_MD_LIST_ITEM_RE = re.compile(r'^\s*(?:([-+*])|(\d{1,9})[.)])(?:[ \t]+(\S)|[ \t]*$)')
+_MD_THEMATIC_BREAK_RE = re.compile(r'^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$')
 
 
 def _code_span_ranges(text: str) -> "list[tuple[int, int]]":
@@ -139,12 +143,19 @@ def _body_code_spans(lines: "list[str]", body_start: int) -> "dict[int, list[tup
     """Line index -> code-span ranges on that line, for body prose lines.
 
     Paragraph text is joined across lines so a span may run over a line break.
-    A blank line, a fence or the lines it encloses, an ATX heading and a list
-    item start end the block, as they end a paragraph. Fences are tracked from
-    the first line exactly as extract_markdown's main loop tracks them.
+    As in CommonMark, the paragraph ends at a blank line (also one holding only
+    block quote markers), a fence or the lines it encloses, an ATX heading, a
+    thematic break, a deeper block quote, and a list item that may interrupt a
+    paragraph: a bullet or an ordered item starting at 1 with content, or any
+    item while the paragraph sits in a list item. A line with fewer quote
+    markers is a lazy continuation and stays in the paragraph. Fences are
+    tracked from the first line exactly as extract_markdown's main loop tracks
+    them.
     """
     spans: "dict[int, list[tuple[int, int]]]" = {}
     block: "list[int]" = []
+    depth = 0  # quote depth of the paragraph's last line
+    in_item = False  # the paragraph began with a list item marker
 
     def flush() -> None:
         if not block:
@@ -174,9 +185,27 @@ def _body_code_spans(lines: "list[str]", body_start: int) -> "dict[int, list[tup
         if idx < body_start or not line.strip() or _MD_ATX_HEADING_RE.match(line):
             flush()
             continue
-        if _MD_LIST_ITEM_RE.match(line):
+        content, line_depth = line, 0
+        while (q := _MD_QUOTE_MARKER_RE.match(content)) is not None:
+            content, line_depth = content[q.end():], line_depth + 1
+        if not content.strip() or _MD_THEMATIC_BREAK_RE.match(content):
             flush()
+            continue
+        if line_depth and _MD_ATX_HEADING_RE.match(content):
+            flush()
+            block.append(idx)
+            flush()
+            continue
+        item = _MD_LIST_ITEM_RE.match(content)
+        if block and (
+            line_depth > depth
+            or (item and (in_item or (item.group(3) and item.group(2) in (None, "1"))))
+        ):
+            flush()
+        if not block:
+            in_item = item is not None
         block.append(idx)
+        depth = line_depth
     flush()
     return spans
 

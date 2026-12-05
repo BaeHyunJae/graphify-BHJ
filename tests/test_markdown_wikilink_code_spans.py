@@ -60,5 +60,30 @@ def test_a_wikilink_outside_any_code_span_stays_a_link(tmp_path, body):
     assert _linked(tmp_path, body) == {"a", "b"}
 
 
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("Para ` [[a]]\n> quoted ` [[b]]\n", {"a", "b"}),
+        ("> quoted ` [[a]]\n> > nested ` [[b]]\n", {"a", "b"}),
+        ("> one ` [[a]]\n>\n> two ` [[b]]\n", {"a", "b"}),
+        ("> text ` [[a]]\n> - item ` [[b]]\n", {"a", "b"}),
+        ("Text ` [[a]]\n1. item ` [[b]]\n", {"a", "b"}),
+        ("- one ` [[a]]\n- two ` [[b]]\n", {"a", "b"}),
+        ("Text ` [[a]]\n***\nmore ` [[b]]\n", {"a", "b"}),
+        ("> quoted `x\n[[a]] lazy` and [[b]]\n", {"b"}),
+        ("Year ` [[a]]\n1990. then ` [[b]]\n", {"b"}),
+    ],
+    ids=["paragraph-then-quote", "deeper-quote", "blank-quote-line", "list-item-in-quote",
+         "ordered-one-interrupts", "sibling-items", "thematic-break",
+         "lazy-quote-continuation", "ordered-not-one-continues"],
+)
+def test_a_code_span_ends_at_the_block_that_holds_it(tmp_path, body, expected):
+    """CommonMark: a block quote, a list item or a thematic break that interrupts
+    a paragraph ends it, and a backtick run cannot close across that boundary.
+    A lazy continuation line, an ordered item not starting at 1, and an empty
+    item do not interrupt a paragraph."""
+    assert _linked(tmp_path, body) == expected
+
+
 def test_fenced_code_stays_skipped(tmp_path):
     assert _linked(tmp_path, "```\n[[a]]\n```\n[[b]]\n") == {"b"}

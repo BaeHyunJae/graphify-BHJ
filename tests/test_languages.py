@@ -1811,14 +1811,14 @@ final class Validator {
     assert (".implicit()", ".make()") not in calls
 
 
-def test_swift_extension_across_files_merges_into_canonical_type():
+def test_swift_extension_across_files_merges_into_canonical_type(tmp_path):
     """`extension Foo` in a separate file from `class Foo` must resolve to a
     single Foo node. tree-sitter-swift parses both as `class_declaration` and
     node ids carry the file stem, so without a corpus-level merge each file
     would emit its own Foo."""
     from graphify.extract import extract
     paths = sorted((FIXTURES / "swift_cross_file").glob("*.swift"))
-    r = extract(paths, cache_root=Path("/tmp/graphify-test-no-cache"))
+    r = extract(paths, cache_root=tmp_path / "no-cache")
     foo_nodes = [n for n in r["nodes"] if n["label"] == "Foo"]
     assert len(foo_nodes) == 1, f"Foo should appear once, got {len(foo_nodes)}: {[n['id'] for n in foo_nodes]}"
     foo_id = foo_nodes[0]["id"]

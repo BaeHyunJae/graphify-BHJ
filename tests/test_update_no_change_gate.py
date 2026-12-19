@@ -138,6 +138,33 @@ def test_oversized_data_json_does_not_block_the_no_change_skip(
     assert _snapshot(root) == before
 
 
+@pytest.mark.parametrize("config", [
+    {"servers": {"remote": {"type": "http", "url": "http://127.0.0.1:8000/mcp"}}},
+    {"inputs": []},
+], ids=["vscode-servers", "no-server-map"])
+def test_valid_mcp_config_does_not_block_the_no_change_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, config: dict
+) -> None:
+    """A well-formed MCP config is never a failed source, whatever map it holds.
+
+    Reported as an error, it stayed out of the manifest, so every later
+    `graphify update` saw it as changed and ran the full pipeline.
+    """
+    root = _corpus(tmp_path / "corpus")
+    (root / ".vscode").mkdir()
+    (root / ".vscode" / "mcp.json").write_text(json.dumps(config), encoding="utf-8")
+    assert _rebuild_code(root, acquire_lock=False) is True
+    before = _snapshot(root)
+    calls = _spy_extract(monkeypatch)
+    capsys.readouterr()
+
+    assert _rebuild_code(root, acquire_lock=False) is True
+
+    assert SKIP_MESSAGE in capsys.readouterr().out
+    assert calls == [], "an unchanged MCP config must not force extraction"
+    assert _snapshot(root) == before
+
+
 def test_new_file_takes_the_full_path(
     built: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

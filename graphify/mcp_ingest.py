@@ -1,7 +1,8 @@
 """mcp_ingest.py — Extract MCP (Model Context Protocol) server configuration files.
 
 Reads `.mcp.json` / `claude_desktop_config.json` / `mcp.json` / `mcp_servers.json`
-and turns the `mcpServers` map into Graphify nodes and edges.
+and turns the server map (`mcpServers`, VS Code's `servers`, or a nested
+`mcp.servers`) into Graphify nodes and edges.
 
 Symmetry with `serve.py`: Graphify exposes itself AS an MCP server. This module
 indexes MCP servers AS a corpus type, completing the loop — an agent that runs
@@ -12,20 +13,21 @@ Entry point:
 
   Returns `{"nodes": [...], "edges": [...]}` compatible with Graphify's
   extraction-result format. Returns `{"nodes": [...], "edges": [...], "error": "..."}`
-  when the file is malformed, too large, or has no `mcpServers` map — the empty
-  result keeps it indistinguishable from "no MCP config here" for downstream
-  callers.
+  when the file is unreadable, malformed or too large. Valid JSON that holds no
+  server map returns `{"nodes": [], "edges": [], "skipped": "..."}`: there is
+  nothing to model, which is not a failed extraction. A failed source stays out
+  of the manifest and is re-extracted on every run (#2879).
 
 Detected filenames (case-sensitive, matched on basename):
   - .mcp.json                       (Claude Code project config)
   - claude_desktop_config.json      (Claude Desktop)
-  - mcp.json                        (generic / per-tool)
+  - mcp.json                        (generic / per-tool, VS Code's .vscode/mcp.json)
   - mcp_servers.json                (alternate naming)
 
 Schema emitted:
   Node kinds:
     - file              the config file itself (label = filename)
-    - mcp_server        one per entry under mcpServers
+    - mcp_server        one per entry in the server map
     - mcp_command       executable (npx, uvx, node, python, ...) — global ID
     - mcp_package       npm / pypi package id parsed from args — global ID
     - env_var           env variable NAME only — global ID. VALUES ARE NEVER READ.
@@ -83,13 +85,33 @@ def is_mcp_config_path(path: Path) -> bool:
     return path.name in MCP_CONFIG_FILENAMES
 
 
+def _server_map(doc: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the server map of a parsed config, or None when it has none.
+
+    Tries the well-known shapes in order and does not search exhaustively:
+    ``mcpServers``, a nested ``{"mcp": {"servers": {...}}}``, then the top-level
+    ``servers`` of VS Code's ``.vscode/mcp.json``.
+    """
+    nested = doc.get("mcp")
+    for candidate in (
+        doc.get("mcpServers"),
+        nested.get("servers") if isinstance(nested, dict) else None,
+        doc.get("servers"),
+    ):
+        if isinstance(candidate, dict):
+            return candidate
+    return None
+
+
 def extract_mcp_config(path: Path) -> dict[str, Any]:
     """Parse an MCP config file into Graphify nodes and edges.
 
     Behaviour matches other extractors in `extract.py`:
       - returns ``{"nodes": [...], "edges": [...]}`` on success
-      - returns ``{"nodes": [], "edges": [], "error": "<reason>"}`` on parse
-        failure, oversize file, or missing ``mcpServers`` map
+      - returns ``{"nodes": [], "edges": [], "error": "<reason>"}`` on read or
+        parse failure, or oversize file
+      - returns ``{"nodes": [], "edges": [], "skipped": "<reason>"}`` for valid
+        JSON without a server map
     """
     try:
         with path.open("rb") as fh:
@@ -111,17 +133,11 @@ def extract_mcp_config(path: Path) -> dict[str, Any]:
         return {"nodes": [], "edges": [], "error": f"mcp_ingest json error: {exc}"}
 
     if not isinstance(doc, dict):
-        return {"nodes": [], "edges": [], "error": "mcp_ingest: root is not an object"}
+        return {"nodes": [], "edges": [], "skipped": "mcp config (root is not an object)"}
 
-    servers = doc.get("mcpServers")
-    if not isinstance(servers, dict):
-        # Some tools nest the map (e.g., {"mcp": {"servers": {...}}}). Try one
-        # well-known alternate shape but do not search exhaustively.
-        nested = doc.get("mcp")
-        if isinstance(nested, dict):
-            servers = nested.get("servers")
-        if not isinstance(servers, dict):
-            return {"nodes": [], "edges": [], "error": "mcp_ingest: no mcpServers map"}
+    servers = _server_map(doc)
+    if servers is None:
+        return {"nodes": [], "edges": [], "skipped": "mcp config (no server map)"}
 
     str_path = str(path)
     file_nid = _make_id(str_path)
@@ -178,7 +194,7 @@ def _emit_server(
     seen_node_ids: set[str],
     seen_edge_keys: set[tuple[str, str, str]],
 ) -> None:
-    """Emit nodes/edges for one entry under ``mcpServers``."""
+    """Emit nodes/edges for one entry of the server map."""
     server_nid = _make_id(file_stem, "mcp_server", server_name)
     _add_node(
         nodes, seen_node_ids,

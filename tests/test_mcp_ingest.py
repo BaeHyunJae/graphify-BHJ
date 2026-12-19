@@ -222,12 +222,40 @@ def test_same_server_name_in_different_dirs_does_not_collide(tmp_path):
 # ── Error handling ───────────────────────────────────────────────────────────
 
 
-def test_missing_mcp_servers_key(tmp_path):
+def test_valid_json_without_a_server_map_is_declined_not_failed(tmp_path):
+    # A well-formed file with nothing to model is not a failed extraction. An
+    # "error" keeps it out of the manifest and re-queues it on every run (#2879).
     p = _write(tmp_path, ".mcp.json", {"unrelated": "shape"})
     r = extract_mcp_config(p)
     assert r["nodes"] == []
     assert r["edges"] == []
-    assert "no mcpServers map" in r.get("error", "")
+    assert "error" not in r
+    assert "no server map" in r.get("skipped", "")
+
+
+def test_vscode_servers_shape(tmp_path):
+    # VS Code's .vscode/mcp.json keeps the map under a top-level "servers" key.
+    (tmp_path / ".vscode").mkdir()
+    p = _write(tmp_path / ".vscode", "mcp.json", {
+        "servers": {
+            "remote": {"type": "http", "url": "http://127.0.0.1:8000/mcp"},
+            "local": {"command": "npx", "args": ["-y", "@scope/server-x"]},
+        },
+    })
+    r = extract_mcp_config(p)
+    assert "error" not in r and "skipped" not in r
+    assert sorted(_label_by_kind(r, "mcp_server")) == ["local", "remote"]
+    assert _label_by_kind(r, "mcp_command") == ["npx"]
+    assert "@scope/server-x" in _label_by_kind(r, "mcp_package")
+
+
+def test_mcp_servers_map_wins_over_servers(tmp_path):
+    p = _write(tmp_path, "mcp.json", {
+        "mcpServers": {"known": {"command": "node"}},
+        "servers": {"other": {"command": "node"}},
+    })
+    r = extract_mcp_config(p)
+    assert _label_by_kind(r, "mcp_server") == ["known"]
 
 
 def test_nested_mcp_servers_shape(tmp_path):
@@ -258,11 +286,12 @@ def test_oversize_file_skipped(tmp_path):
     assert "too large" in r.get("error", "")
 
 
-def test_root_not_an_object(tmp_path):
+def test_root_not_an_object_is_declined(tmp_path):
     p = tmp_path / ".mcp.json"
     p.write_text("[1, 2, 3]", encoding="utf-8")
     r = extract_mcp_config(p)
-    assert "root is not an object" in r.get("error", "")
+    assert "error" not in r
+    assert "root is not an object" in r.get("skipped", "")
 
 
 def test_non_dict_server_entry_skipped(tmp_path):
